@@ -1,0 +1,124 @@
+defmodule Ciggy do
+  @moduledoc """
+  NIF bindings for Liquid Confidential Transaction sighash computation.
+
+  Wraps the `elements` Rust crate — the canonical Liquid CT reference
+  implementation — to compute BIP-341 Taproot key-path signature
+  hashes with the six Elements-specific extensions (genesis hash,
+  outpoint flags, asset amounts, issuances, issuance rangeproofs,
+  output witnesses).
+
+  Consumers pass a serialised transaction + prevouts + genesis hash
+  and get back a 32-byte sighash ready to sign with any BIP-340
+  Schnorr signer (`Cashew`, `Hydra`, `libsecp256k1`, etc.).
+
+  ## Why not roll our own
+
+  The Liquid sighash pre-image includes CT-specific fields whose
+  wire serialisation is easy to get wrong and impossible to observe
+  wrong until a signed transaction is rejected by `elementsd`.
+  Delegating to the reference implementation makes correctness a
+  build-time concern rather than a debug-in-production concern.
+
+  ## Genesis hashes
+
+  Liquid networks have distinct genesis blocks. The 32-byte hash
+  must match the network the tx will be broadcast to:
+
+  - **Liquid mainnet**: `1466275836220db2944ca059a3a10ef6fd2ea684b0688d2c379296888a206003`
+  - **Liquid testnet**: `a771da8e52ee6ad581ed1e9a99825e5b3b7992225534d75d4d31f38b1eb03e01`
+  - **Elements regtest**: varies per instance (query `elementsd getblockhash 0`)
+
+  Callers pass the hash as a raw 32-byte binary.
+  """
+
+  use Rustler,
+    otp_app: :ciggy,
+    crate: "ciggy"
+
+  @doc """
+  Compute the BIP-341 Liquid Taproot key-path signature hash for
+  `input_index` of `tx_bin`.
+
+  ## Arguments
+
+  - `tx_bin` — serialised Liquid transaction bytes
+  - `input_index` — 0-based index of the input being signed
+  - `prevouts` — list of serialised `TxOut` bytes, one per input in the tx
+  - `sighash_type` — BIP-341 sighash type byte (default `0x00`,
+    all `0x01`, none `0x02`, single `0x03`, and their `_anyonecanpay`
+    variants at `0x81` / `0x82` / `0x83`)
+  - `genesis_hash` — 32-byte network genesis block hash
+
+  Returns `{:ok, sighash}` where `sighash` is a 32-byte binary, or
+  `{:error, reason}` on decode / parameter / computation failure.
+  """
+  @spec taproot_key_spend_sighash(
+          binary(),
+          non_neg_integer(),
+          [binary()],
+          0..255,
+          binary()
+        ) :: {:ok, binary()} | {:error, atom()}
+  def taproot_key_spend_sighash(tx_bin, input_index, prevouts, sighash_type, genesis_hash)
+      when is_binary(tx_bin) and is_integer(input_index) and input_index >= 0 and
+             is_list(prevouts) and is_integer(sighash_type) and sighash_type >= 0 and
+             sighash_type <= 255 and is_binary(genesis_hash) and byte_size(genesis_hash) == 32 do
+    do_taproot_key_spend_sighash(tx_bin, input_index, prevouts, sighash_type, genesis_hash)
+  end
+
+  def taproot_key_spend_sighash(_tx, _idx, _prevouts, _type, _genesis),
+    do: {:error, :invalid_input}
+
+  # NIF entry point — implementation lives in native/ciggy/src/lib.rs.
+  # Direct calls bypass the input-validation wrapper above.
+  @spec do_taproot_key_spend_sighash(binary(), non_neg_integer(), [binary()], 0..255, binary()) ::
+          {:ok, binary()} | {:error, atom()}
+  def do_taproot_key_spend_sighash(_tx, _idx, _prevouts, _type, _genesis),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Extract the tx + prevouts from a base64-encoded PSET and compute
+  the BIP-341 Liquid Taproot key-path sighash for every input.
+
+  Returns `{:ok, [sighash_per_input]}` — a list of 32-byte binaries
+  in input order. Each input needs its own FROST signing round.
+
+  Primary entry point for payout signing pipelines that already
+  produced a blinded PSBT via `elementsd blindpsbt`.
+  """
+  @spec psbt_sighashes(binary(), 0..255, binary()) ::
+          {:ok, [binary()]} | {:error, atom()}
+  def psbt_sighashes(psbt_b64, sighash_type, genesis_hash)
+      when is_binary(psbt_b64) and is_integer(sighash_type) and sighash_type >= 0 and
+             sighash_type <= 255 and is_binary(genesis_hash) and byte_size(genesis_hash) == 32 do
+    do_psbt_sighashes(psbt_b64, sighash_type, genesis_hash)
+  end
+
+  def psbt_sighashes(_psbt, _type, _genesis), do: {:error, :invalid_input}
+
+  @spec do_psbt_sighashes(binary(), 0..255, binary()) :: {:ok, [binary()]} | {:error, atom()}
+  def do_psbt_sighashes(_psbt, _type, _genesis), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Asserts the NIF library loaded successfully. Raises with a
+  useful message if the NIF failed to boot — call from application
+  startup to fail-fast rather than crash mid-request.
+  """
+  @spec ensure_loaded!() :: :ok
+  def ensure_loaded! do
+    {:ok, _} = test_fixture()
+    :ok
+  rescue
+    e -> reraise "Ciggy NIF not loaded: #{inspect(e)}", __STACKTRACE__
+  end
+
+  @doc """
+  Test-only: returns `{:ok, {tx_bin, prevout_bin, genesis_hash}}`
+  — canonical Elements-serialised bytes for a minimal Liquid
+  Taproot key-path spend. Use in tests to exercise
+  `taproot_key_spend_sighash/5` without hand-serialising bytes.
+  """
+  @spec test_fixture() :: {:ok, {binary(), binary(), binary()}}
+  def test_fixture, do: :erlang.nif_error(:nif_not_loaded)
+end
