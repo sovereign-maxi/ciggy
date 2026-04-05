@@ -1,0 +1,14 @@
+[package]
+name = "ciggy"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ciggy"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler = "=0.37.0"
+elements = "=0.25.2"
+base64 = "=0.22.1"

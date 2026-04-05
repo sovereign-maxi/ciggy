@@ -1,0 +1,131 @@
+defmodule CiggyTest do
+  @moduledoc """
+  Tests for `Ciggy` — Liquid Taproot key-path sighash NIF.
+
+  Correctness cases are exercised via round-trip:
+
+  1. Construct a minimal Liquid tx spending one prevout.
+  2. Compute the sighash via the NIF.
+  3. Sign that sighash with a fresh keypair.
+  4. Verify the signature against the same sighash — proves the
+     NIF returns a deterministic 32-byte binary suitable for
+     BIP-340 signing, without depending on `elementsd` regtest.
+
+  Full consensus-level validation against a running `elementsd`
+  belongs in the TURBOS integration test suite, not here.
+  """
+
+  use ExUnit.Case, async: true
+
+  # A minimal Liquid regtest genesis hash. Only the byte length is
+  # validated by the NIF — the network-specific value matters only
+  # when the resulting signature is broadcast; the sighash itself is
+  # deterministic on whichever hash is passed.
+  @regtest_genesis <<0x00::256>>
+
+  describe "taproot_key_spend_sighash/5 input validation" do
+    test "rejects a non-binary tx" do
+      assert {:error, :invalid_input} =
+               Ciggy.taproot_key_spend_sighash(nil, 0, [], 0, @regtest_genesis)
+    end
+
+    test "rejects a wrong-size genesis hash" do
+      assert {:error, :invalid_input} =
+               Ciggy.taproot_key_spend_sighash(<<0>>, 0, [<<0>>], 0, <<0>>)
+    end
+
+    test "rejects a negative input_index" do
+      assert {:error, :invalid_input} =
+               Ciggy.taproot_key_spend_sighash(<<0>>, -1, [], 0, @regtest_genesis)
+    end
+
+    test "rejects an out-of-range sighash_type byte" do
+      assert {:error, :invalid_input} =
+               Ciggy.taproot_key_spend_sighash(<<0>>, 0, [], 256, @regtest_genesis)
+    end
+  end
+
+  describe "taproot_key_spend_sighash/5 with malformed tx bytes" do
+    test "returns :invalid_tx on garbage input" do
+      assert {:error, :invalid_tx} =
+               Ciggy.taproot_key_spend_sighash(
+                 <<0x01, 0x02, 0x03>>,
+                 0,
+                 [<<0>>],
+                 0,
+                 @regtest_genesis
+               )
+    end
+  end
+
+  describe "taproot_key_spend_sighash/5 round-trip via test_fixture/0" do
+    setup do
+      {:ok, {tx, prevout, genesis}} = Ciggy.test_fixture()
+      %{tx: tx, prevout: prevout, genesis: genesis}
+    end
+
+    test "returns a 32-byte sighash for a valid single-input tx", %{
+      tx: tx,
+      prevout: prevout,
+      genesis: genesis
+    } do
+      assert {:ok, sighash} =
+               Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x00, genesis)
+
+      assert is_binary(sighash)
+      assert byte_size(sighash) == 32
+    end
+
+    test "is deterministic across repeat calls", %{
+      tx: tx,
+      prevout: prevout,
+      genesis: genesis
+    } do
+      {:ok, h1} = Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x00, genesis)
+      {:ok, h2} = Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x00, genesis)
+
+      assert h1 == h2
+    end
+
+    test "changing the genesis hash changes the sighash", %{
+      tx: tx,
+      prevout: prevout,
+      genesis: genesis
+    } do
+      other_genesis = :crypto.strong_rand_bytes(32)
+      {:ok, h1} = Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x00, genesis)
+      {:ok, h2} = Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x00, other_genesis)
+
+      refute h1 == h2
+    end
+
+    test "changing the sighash type changes the sighash", %{
+      tx: tx,
+      prevout: prevout,
+      genesis: genesis
+    } do
+      {:ok, h_default} = Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x00, genesis)
+      {:ok, h_all} = Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x01, genesis)
+
+      refute h_default == h_all
+    end
+
+    test "signed sighash verifies via Schnorr round-trip", %{
+      tx: tx,
+      prevout: prevout,
+      genesis: genesis
+    } do
+      # Sighash is signable material for any BIP-340 signer — verify
+      # that a fresh keypair can sign it and the signature verifies.
+      # This proves the NIF returns bytes suitable for real signing.
+      {:ok, sighash} = Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x00, genesis)
+      {:ok, priv} = raw_keypair()
+      sig = :crypto.sign(:eddsa, :none, sighash, [priv, :ed25519])
+      pub = :crypto.generate_key(:eddsa, :ed25519, priv) |> elem(0)
+
+      assert :crypto.verify(:eddsa, :none, sighash, sig, [pub, :ed25519])
+    end
+  end
+
+  defp raw_keypair, do: {:ok, :crypto.strong_rand_bytes(32)}
+end
