@@ -121,11 +121,74 @@ defmodule CiggyTest do
       {:ok, sighash} = Ciggy.taproot_key_spend_sighash(tx, 0, [prevout], 0x00, genesis)
       {:ok, priv} = raw_keypair()
       sig = :crypto.sign(:eddsa, :none, sighash, [priv, :ed25519])
-      pub = :crypto.generate_key(:eddsa, :ed25519, priv) |> elem(0)
+      pub = elem(:crypto.generate_key(:eddsa, :ed25519, priv), 0)
 
       assert :crypto.verify(:eddsa, :none, sighash, sig, [pub, :ed25519])
     end
   end
 
   defp raw_keypair, do: {:ok, :crypto.strong_rand_bytes(32)}
+
+  describe "psbt_sighashes/3" do
+    setup do
+      {:ok, {psbt, genesis}} = Ciggy.test_psbt_fixture()
+      %{psbt: psbt, genesis: genesis}
+    end
+
+    test "returns a list of 32-byte sighashes, one per input", %{
+      psbt: psbt,
+      genesis: genesis
+    } do
+      assert {:ok, sighashes} = Ciggy.psbt_sighashes(psbt, 0x00, genesis)
+      assert is_list(sighashes)
+      assert length(sighashes) == 1
+      assert [<<_sighash::256>>] = sighashes
+    end
+
+    test "is deterministic across repeat calls", %{psbt: psbt, genesis: genesis} do
+      {:ok, [h1]} = Ciggy.psbt_sighashes(psbt, 0x00, genesis)
+      {:ok, [h2]} = Ciggy.psbt_sighashes(psbt, 0x00, genesis)
+      assert h1 == h2
+    end
+
+    test "returns :invalid_psbt on garbage input", %{genesis: genesis} do
+      assert {:error, :invalid_psbt_base64} =
+               Ciggy.psbt_sighashes("not-base64!!", 0x00, genesis)
+    end
+
+    test "rejects wrong-size genesis via input guard", %{psbt: psbt} do
+      assert {:error, :invalid_input} = Ciggy.psbt_sighashes(psbt, 0x00, <<0>>)
+    end
+  end
+
+  describe "attach_tap_key_sig/3" do
+    setup do
+      {:ok, {psbt, _genesis}} = Ciggy.test_psbt_fixture()
+      %{psbt: psbt, sig: :crypto.strong_rand_bytes(64)}
+    end
+
+    test "returns an updated base64 PSBT with the sig field populated", %{
+      psbt: psbt,
+      sig: sig
+    } do
+      assert {:ok, updated} = Ciggy.attach_tap_key_sig(psbt, 0, sig)
+      assert is_binary(updated)
+      # Different from input since a new field was added.
+      refute updated == psbt
+    end
+
+    test "rejects out-of-range input_index", %{psbt: psbt, sig: sig} do
+      assert {:error, :input_index_out_of_range} = Ciggy.attach_tap_key_sig(psbt, 99, sig)
+    end
+
+    test "rejects wrong-size signature via input guard", %{psbt: psbt} do
+      assert {:error, :invalid_input} =
+               Ciggy.attach_tap_key_sig(psbt, 0, <<1, 2, 3>>)
+    end
+
+    test "returns :invalid_psbt on garbage input", %{sig: sig} do
+      assert {:error, :invalid_psbt_base64} =
+               Ciggy.attach_tap_key_sig("not-base64!!", 0, sig)
+    end
+  end
 end

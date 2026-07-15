@@ -133,7 +133,7 @@ fn error_atom<'a>(env: Env<'a>, reason: &str) -> Term<'a> {
 /// takes a blinded PSBT (post-`blindpsbt`) and returns everything
 /// the signer needs to produce witness data.
 #[rustler::nif]
-fn psbt_sighashes<'a>(
+fn do_psbt_sighashes<'a>(
     env: Env<'a>,
     psbt_b64: Binary,
     sighash_type_byte: u8,
@@ -144,11 +144,11 @@ fn psbt_sighashes<'a>(
         Err(_) => return error_atom(env, "invalid_psbt_encoding"),
     };
 
-    let bin = match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_str.trim())
-    {
-        Ok(b) => b,
-        Err(_) => return error_atom(env, "invalid_psbt_base64"),
-    };
+    let bin =
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_str.trim()) {
+            Ok(b) => b,
+            Err(_) => return error_atom(env, "invalid_psbt_base64"),
+        };
 
     let pset: PartiallySignedTransaction = match deserialize(&bin) {
         Ok(p) => p,
@@ -185,7 +185,7 @@ fn psbt_sighashes<'a>(
     };
 
     let mut cache = SighashCache::new(&tx);
-    let mut sighash_bins: Vec<Vec<u8>> = Vec::with_capacity(inputs.len());
+    let mut sighash_terms: Vec<Term<'a>> = Vec::with_capacity(inputs.len());
 
     for idx in 0..inputs.len() {
         let sh = match cache.taproot_key_spend_signature_hash(
@@ -198,10 +198,105 @@ fn psbt_sighashes<'a>(
             Err(_) => return error_atom(env, "sighash_failed"),
         };
 
-        sighash_bins.push(sh.to_byte_array().to_vec());
+        let bytes = sh.to_byte_array();
+        let mut bin = NewBinary::new(env, 32);
+        bin.as_mut_slice().copy_from_slice(&bytes);
+        sighash_terms.push(Binary::from(bin).to_term(env));
     }
 
-    ok_term(env, sighash_bins.encode(env))
+    ok_term(env, sighash_terms.encode(env))
+}
+
+/// Attach a 64-byte BIP-340 Schnorr signature as `PSBT_IN_TAP_KEY_SIG`
+/// on the input at `input_index` of the base64-encoded PSET. Returns
+/// the updated PSET as base64.
+///
+/// Uses `SchnorrSighashType::Default` — the 64-byte-signature form
+/// that produces the smallest Taproot witness. Callers signing with
+/// a non-default sighash type must pass a 65-byte signature (sig ||
+/// hash_type_byte); the NIF forwards to `SchnorrSig::from_slice`
+/// which handles both lengths.
+#[rustler::nif]
+fn do_attach_tap_key_sig<'a>(
+    env: Env<'a>,
+    psbt_b64: Binary,
+    input_index: u32,
+    signature: Binary,
+) -> Term<'a> {
+    let b64_str = match std::str::from_utf8(psbt_b64.as_slice()) {
+        Ok(s) => s,
+        Err(_) => return error_atom(env, "invalid_psbt_encoding"),
+    };
+
+    let bin =
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_str.trim()) {
+            Ok(b) => b,
+            Err(_) => return error_atom(env, "invalid_psbt_base64"),
+        };
+
+    let mut pset: PartiallySignedTransaction = match deserialize(&bin) {
+        Ok(p) => p,
+        Err(_) => return error_atom(env, "invalid_psbt"),
+    };
+
+    let sig = match elements::schnorr::SchnorrSig::from_slice(signature.as_slice()) {
+        Ok(s) => s,
+        Err(_) => return error_atom(env, "invalid_signature"),
+    };
+
+    let inputs = pset.inputs_mut();
+    let idx = input_index as usize;
+
+    if idx >= inputs.len() {
+        return error_atom(env, "input_index_out_of_range");
+    }
+
+    inputs[idx].tap_key_sig = Some(sig);
+
+    let updated = serialize(&pset);
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &updated);
+
+    let mut out = NewBinary::new(env, b64.len());
+    out.as_mut_slice().copy_from_slice(b64.as_bytes());
+
+    ok_term(env, Binary::from(out).to_term(env))
+}
+
+/// Test-only: constructs a minimal but valid Liquid PSET containing
+/// one input spending a dummy Taproot prevout and one output. Returns
+/// `{psbt_b64, genesis_bin}` as two binaries. Lets consumers seed
+/// `Elements.Fake` (or similar stubs) with a real PSET their tests
+/// can feed through the sighash + attach + finalise pipeline.
+#[rustler::nif]
+fn test_psbt_fixture<'a>(env: Env<'a>) -> Term<'a> {
+    let (tx, prevout, genesis) = build_test_tx();
+
+    let mut pset = PartiallySignedTransaction::from_tx(tx);
+
+    // PSET_IN_WITNESS_UTXO is the only required field for the sighash
+    // path to work — plug it in on the sole input.
+    if let Some(input) = pset.inputs_mut().first_mut() {
+        input.witness_utxo = Some(prevout);
+    }
+
+    let bytes = serialize(&pset);
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+
+    let mut b64_bin = NewBinary::new(env, b64.len());
+    b64_bin.as_mut_slice().copy_from_slice(b64.as_bytes());
+
+    let mut gen_bin = NewBinary::new(env, 32);
+    gen_bin.as_mut_slice().copy_from_slice(&genesis);
+
+    let tuple = rustler::types::tuple::make_tuple(
+        env,
+        &[
+            Binary::from(b64_bin).to_term(env),
+            Binary::from(gen_bin).to_term(env),
+        ],
+    );
+
+    ok_term(env, tuple)
 }
 
 /// Test-only: constructs a minimal but valid Liquid Taproot key-path
@@ -210,6 +305,39 @@ fn psbt_sighashes<'a>(
 /// canonical bytes it doesn't have to hand-serialise itself.
 #[rustler::nif]
 fn test_fixture<'a>(env: Env<'a>) -> Term<'a> {
+    let (tx, prevout, genesis) = build_test_tx();
+
+    let tx_bin = serialize(&tx);
+    let prevout_bin = serialize(&prevout);
+
+    let mut tx_out = NewBinary::new(env, tx_bin.len());
+    tx_out.as_mut_slice().copy_from_slice(&tx_bin);
+    let mut prev_out = NewBinary::new(env, prevout_bin.len());
+    prev_out.as_mut_slice().copy_from_slice(&prevout_bin);
+    let mut gen_out = NewBinary::new(env, 32);
+    gen_out.as_mut_slice().copy_from_slice(&genesis);
+
+    let tuple = rustler::types::tuple::make_tuple(
+        env,
+        &[
+            Binary::from(tx_out).to_term(env),
+            Binary::from(prev_out).to_term(env),
+            Binary::from(gen_out).to_term(env),
+        ],
+    );
+
+    ok_term(env, tuple)
+}
+
+fn ok_term<'a>(env: Env<'a>, value: Term<'a>) -> Term<'a> {
+    let ok = rustler::types::atom::ok().to_term(env);
+    rustler::types::tuple::make_tuple(env, &[ok, value])
+}
+
+// Builds the shared minimal tx + prevout used by both test_fixture
+// and test_psbt_fixture. Deterministic so tests can assert stable
+// output.
+fn build_test_tx() -> (Transaction, TxOut, [u8; 32]) {
     // Deterministic 32-byte "prev-txid".
     let mut prev_txid_bytes = [0u8; 32];
     for (i, b) in prev_txid_bytes.iter_mut().enumerate() {
@@ -218,8 +346,6 @@ fn test_fixture<'a>(env: Env<'a>) -> Term<'a> {
     let prev_txid = Txid::from_byte_array(prev_txid_bytes);
 
     // Trivial P2TR-shaped scriptPubKey: OP_1 <32-byte x-only key>.
-    // Not a real spend script; the sighash algorithm doesn't validate
-    // spendability, only serialises the bytes.
     let mut spk_bytes = vec![0x51, 0x20];
     spk_bytes.extend_from_slice(&[0x11u8; 32]);
     let script_pubkey = Script::from(spk_bytes);
@@ -236,8 +362,6 @@ fn test_fixture<'a>(env: Env<'a>) -> Term<'a> {
         witness: TxOutWitness::default(),
     };
 
-    // Tx: one input spending that prevout, one output paying the same
-    // amount to itself (minus a token fee for structural completeness).
     let output = TxOut {
         asset,
         value: Value::Explicit(99_000),
@@ -265,35 +389,7 @@ fn test_fixture<'a>(env: Env<'a>) -> Term<'a> {
         output: vec![output],
     };
 
-    let tx_bin = serialize(&tx);
-    let prevout_bin = serialize(&prevout);
-
-    // Elements regtest genesis (varies per instance; the sighash algo
-    // hashes whatever's supplied so a fixture value is fine here).
-    let genesis = [0x33u8; 32];
-
-    let mut tx_out = NewBinary::new(env, tx_bin.len());
-    tx_out.as_mut_slice().copy_from_slice(&tx_bin);
-    let mut prev_out = NewBinary::new(env, prevout_bin.len());
-    prev_out.as_mut_slice().copy_from_slice(&prevout_bin);
-    let mut gen_out = NewBinary::new(env, 32);
-    gen_out.as_mut_slice().copy_from_slice(&genesis);
-
-    let tuple = rustler::types::tuple::make_tuple(
-        env,
-        &[
-            Binary::from(tx_out).to_term(env),
-            Binary::from(prev_out).to_term(env),
-            Binary::from(gen_out).to_term(env),
-        ],
-    );
-
-    ok_term(env, tuple)
-}
-
-fn ok_term<'a>(env: Env<'a>, value: Term<'a>) -> Term<'a> {
-    let ok = rustler::types::atom::ok().to_term(env);
-    rustler::types::tuple::make_tuple(env, &[ok, value])
+    (tx, prevout, [0x33u8; 32])
 }
 
 rustler::init!("Elixir.Ciggy");
