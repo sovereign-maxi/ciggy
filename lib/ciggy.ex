@@ -107,11 +107,35 @@ defmodule Ciggy do
   """
   @spec ensure_loaded!() :: :ok
   def ensure_loaded! do
-    {:ok, _} = test_fixture()
+    {:ok, _fixture} = test_fixture()
     :ok
   rescue
     e -> reraise "Ciggy NIF not loaded: #{inspect(e)}", __STACKTRACE__
   end
+
+  @doc """
+  Attach a 64-byte BIP-340 Schnorr signature as `PSBT_IN_TAP_KEY_SIG`
+  on the input at `input_index` of `psbt_b64`. Returns the updated
+  base64-encoded PSET.
+
+  Assumes `SchnorrSighashType::Default` (64-byte signature) — the
+  canonical Taproot key-path witness form. Callers signing with a
+  non-default sighash type pass a 65-byte signature (sig ||
+  hash_type_byte).
+  """
+  @spec attach_tap_key_sig(binary(), non_neg_integer(), binary()) ::
+          {:ok, binary()} | {:error, atom()}
+  def attach_tap_key_sig(psbt_b64, input_index, signature)
+      when is_binary(psbt_b64) and is_integer(input_index) and input_index >= 0 and
+             is_binary(signature) and byte_size(signature) in [64, 65] do
+    do_attach_tap_key_sig(psbt_b64, input_index, signature)
+  end
+
+  def attach_tap_key_sig(_psbt, _idx, _sig), do: {:error, :invalid_input}
+
+  @spec do_attach_tap_key_sig(binary(), non_neg_integer(), binary()) ::
+          {:ok, binary()} | {:error, atom()}
+  def do_attach_tap_key_sig(_psbt, _idx, _sig), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   Test-only: returns `{:ok, {tx_bin, prevout_bin, genesis_hash}}`
@@ -121,4 +145,14 @@ defmodule Ciggy do
   """
   @spec test_fixture() :: {:ok, {binary(), binary(), binary()}}
   def test_fixture, do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Test-only: returns `{:ok, {psbt_b64, genesis_hash}}` — a minimal
+  valid Liquid PSET (single input with witness_utxo populated, single
+  output) plus its network genesis hash. Consumers seed
+  `Elements.Fake` (or similar) with the PSET so downstream sighash
+  computation can run through real ciggy code paths in tests.
+  """
+  @spec test_psbt_fixture() :: {:ok, {binary(), binary()}}
+  def test_psbt_fixture, do: :erlang.nif_error(:nif_not_loaded)
 end
