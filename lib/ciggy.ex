@@ -138,6 +138,42 @@ defmodule Ciggy do
   def do_attach_tap_key_sig(_psbt, _idx, _sig), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
+  Blinds a PSET's confidential outputs in two phases so the caller
+  can recover blinding factors for a chosen subset of outputs
+  (typically: the change output back to custody).
+
+  ## Arguments
+
+    * `psbt_b64` — base64-encoded PSET with outputs marked for
+      blinding (`blinding_key` set + `blinder_index` pointing to a
+      real input).
+    * `input_secrets` — list of maps, one per confidential input the
+      PSET spends. Each map is `%{input_index, value, asset,
+      value_bf, asset_bf}` with 32-byte binaries for asset + blinding
+      factors. The crate's blinder sums these to balance against the
+      outputs — miss one and the balancing math produces garbage.
+    * `save_output_indices` — list of output indices whose blinding
+      factors the caller wants returned. All other blindable outputs
+      are handled by `blind_last` (factors discarded).
+
+  Returns `{:ok, {blinded_psbt_b64, [output_factor_map]}}` where
+  each `output_factor_map` is `%{output_index, value, asset,
+  value_bf, asset_bf}`.
+  """
+  @spec pset_blind(binary(), [map()], [non_neg_integer()]) ::
+          {:ok, {binary(), [map()]}} | {:error, atom()}
+  def pset_blind(psbt_b64, input_secrets, save_output_indices)
+      when is_binary(psbt_b64) and is_list(input_secrets) and is_list(save_output_indices) do
+    do_pset_blind(psbt_b64, input_secrets, save_output_indices)
+  end
+
+  def pset_blind(_psbt, _secrets, _indices), do: {:error, :invalid_input}
+
+  @spec do_pset_blind(binary(), [map()], [non_neg_integer()]) ::
+          {:ok, {binary(), [map()]}} | {:error, atom()}
+  def do_pset_blind(_psbt, _secrets, _indices), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
   Test-only: returns `{:ok, {tx_bin, prevout_bin, genesis_hash}}`
   — canonical Elements-serialised bytes for a minimal Liquid
   Taproot key-path spend. Use in tests to exercise
