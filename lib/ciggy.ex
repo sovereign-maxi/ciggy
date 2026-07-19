@@ -164,7 +164,14 @@ defmodule Ciggy do
           {:ok, {binary(), [map()]}} | {:error, atom()}
   def pset_blind(psbt_b64, input_secrets, save_output_indices)
       when is_binary(psbt_b64) and is_list(input_secrets) and is_list(save_output_indices) do
-    do_pset_blind(psbt_b64, input_secrets, save_output_indices)
+    case do_pset_blind(psbt_b64, input_secrets, save_output_indices) do
+      {:ok, {blinded, factors}} ->
+        binarified = Enum.map(factors, &binarify_bytes(&1, [:asset, :value_bf, :asset_bf]))
+        {:ok, {blinded, binarified}}
+
+      err ->
+        err
+    end
   end
 
   def pset_blind(_psbt, _secrets, _indices), do: {:error, :invalid_input}
@@ -172,6 +179,50 @@ defmodule Ciggy do
   @spec do_pset_blind(binary(), [map()], [non_neg_integer()]) ::
           {:ok, {binary(), [map()]}} | {:error, atom()}
   def do_pset_blind(_psbt, _secrets, _indices), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Reads value / asset / blinding factors from a Liquid transaction
+  output. Handles both flavours:
+
+    * **Unconfidential** outputs return the explicit value + asset
+      with 32-byte zero blinding factors. `blinding_key` is ignored.
+    * **Confidential** outputs run through `TxOut::unblind` with the
+      provided 32-byte blinding privkey to recover the sender's
+      chosen factors. Pass `<<>>` when the caller is certain the
+      output is unconfidential; the NIF returns
+      `{:error, :blinding_key_required}` if it turns out to be
+      confidential.
+
+  Returns `%{value, asset, value_bf, asset_bf}` — persist via
+  `Blinding.store/3` so the next payout spending this output can
+  feed the factors to `pset_blind/3` as an input secret.
+  """
+  @spec unblind_txout(binary(), binary()) ::
+          {:ok, map()} | {:error, atom()}
+  def unblind_txout(txout_bin, blinding_key)
+      when is_binary(txout_bin) and is_binary(blinding_key) do
+    case do_unblind_txout(txout_bin, blinding_key) do
+      {:ok, map} -> {:ok, binarify_bytes(map, [:asset, :value_bf, :asset_bf])}
+      err -> err
+    end
+  end
+
+  def unblind_txout(_txout, _key), do: {:error, :invalid_input}
+
+  @spec do_unblind_txout(binary(), binary()) :: {:ok, map()} | {:error, atom()}
+  def do_unblind_txout(_txout, _key), do: :erlang.nif_error(:nif_not_loaded)
+
+  # Rust's Vec<u8> encodes as an Erlang list; convert the byte
+  # fields back to binaries so downstream Elixir code doesn't have
+  # to remember which fields came through the NIF layer.
+  defp binarify_bytes(map, fields) do
+    Enum.reduce(fields, map, fn field, acc ->
+      case Map.get(acc, field) do
+        list when is_list(list) -> Map.put(acc, field, :binary.list_to_bin(list))
+        _ -> acc
+      end
+    end)
+  end
 
   @doc """
   Test-only: returns `{:ok, {tx_bin, prevout_bin, genesis_hash}}`
