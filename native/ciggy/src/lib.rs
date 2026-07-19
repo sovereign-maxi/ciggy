@@ -1,13 +1,22 @@
+use elements::address::AddressParams;
 use elements::confidential::{Asset, AssetBlindingFactor, Nonce, Value, ValueBlindingFactor};
 use elements::encode::{deserialize, serialize, Decodable};
 use elements::hashes::Hash;
 use elements::pset::PartiallySignedTransaction;
+use elements::schnorr::{TapTweak, XOnlyPublicKey};
+use elements::secp256k1_zkp::PublicKey;
 use elements::sighash::{Prevouts, SchnorrSighashType, SighashCache};
 use elements::{
-    AssetId, BlockHash, LockTime, OutPoint, Script, Sequence, Transaction, TxIn, TxInWitness,
-    TxOut, TxOutSecrets, TxOutWitness, Txid,
+    Address, AssetId, BlockHash, LockTime, OutPoint, Script, Sequence, Transaction, TxIn,
+    TxInWitness, TxOut, TxOutSecrets, TxOutWitness, Txid,
 };
-use rustler::{Binary, Encoder, Env, NewBinary, Term};
+use rustler::{Atom, Binary, Encoder, Env, NewBinary, Term};
+
+rustler::atoms! {
+    liquid_mainnet,
+    liquid_testnet,
+    elements_regtest,
+}
 use secp256k1_zkp::rand::rngs::OsRng;
 use secp256k1_zkp::Secp256k1;
 use std::collections::HashMap;
@@ -626,6 +635,140 @@ fn do_unblind_txout<'a>(
         Ok(t) => t,
         Err(_) => return error_atom(env, "invalid_txout"),
     };
+
+    match (txout.value, txout.asset) {
+        (Value::Explicit(value), Asset::Explicit(asset_id)) => {
+            let asset_bytes = asset_id.into_inner().to_byte_array().to_vec();
+            let zero = vec![0u8; 32];
+
+            let out = UnblindedOutput {
+                value,
+                asset: asset_bytes,
+                value_bf: zero.clone(),
+                asset_bf: zero,
+            };
+
+            ok_term(env, out.encode(env))
+        }
+
+        (Value::Confidential(_), Asset::Confidential(_)) => {
+            if blinding_key_bin.as_slice().is_empty() {
+                return error_atom(env, "blinding_key_required");
+            }
+
+            let sk = match secp256k1_zkp::SecretKey::from_slice(blinding_key_bin.as_slice()) {
+                Ok(k) => k,
+                Err(_) => return error_atom(env, "invalid_blinding_key"),
+            };
+
+            let secp = Secp256k1::new();
+
+            let secrets = match txout.unblind(&secp, sk) {
+                Ok(s) => s,
+                Err(_) => return error_atom(env, "unblind_failed"),
+            };
+
+            let out = UnblindedOutput {
+                value: secrets.value,
+                asset: secrets.asset.into_inner().to_byte_array().to_vec(),
+                value_bf: secrets.value_bf.into_inner().as_ref().to_vec(),
+                asset_bf: secrets.asset_bf.into_inner().as_ref().to_vec(),
+            };
+
+            ok_term(env, out.encode(env))
+        }
+
+        _ => error_atom(env, "mixed_confidentiality"),
+    }
+}
+
+/// Confidential P2TR address for the given tweaked x-only pubkey
+/// + blinding pubkey. Network is one of the atoms `:liquid_mainnet`,
+/// `:liquid_testnet`, `:elements_regtest`. Returns the blech32
+/// address string (`el1...`, `tel1...`, or similar).
+///
+/// The x-only pubkey MUST already be Taproot-tweaked (i.e. the
+/// output of BIP-341's `Q = P + t*G` — the same value TURBOS's
+/// existing `Turbos.Federation.Taproot.derive/2` uses as the
+/// witness program). The blinding pubkey is a 33-byte compressed
+/// secp256k1 pubkey derived per-address from a SLIP-77-style
+/// blinding master key.
+#[rustler::nif]
+fn do_p2tr_ct_address<'a>(
+    env: Env<'a>,
+    tweaked_x_only: Binary,
+    blinding_pubkey_33: Binary,
+    network: Atom,
+) -> Term<'a> {
+    if tweaked_x_only.as_slice().len() != 32 {
+        return error_atom(env, "invalid_x_only_pubkey_length");
+    }
+
+    let x_only = match XOnlyPublicKey::from_slice(tweaked_x_only.as_slice()) {
+        Ok(k) => k,
+        Err(_) => return error_atom(env, "invalid_x_only_pubkey"),
+    };
+
+    // The Taproot tweak was applied on the Elixir side already;
+    // `dangerous_assume_tweaked` tells the crate to trust that.
+    let tweaked = x_only.dangerous_assume_tweaked();
+
+    if blinding_pubkey_33.as_slice().len() != 33 {
+        return error_atom(env, "invalid_blinding_pubkey_length");
+    }
+
+    let blinder = match PublicKey::from_slice(blinding_pubkey_33.as_slice()) {
+        Ok(k) => k,
+        Err(_) => return error_atom(env, "invalid_blinding_pubkey"),
+    };
+
+    let params: &'static AddressParams = if network == liquid_mainnet() {
+        &AddressParams::LIQUID
+    } else if network == liquid_testnet() {
+        &AddressParams::LIQUID_TESTNET
+    } else if network == elements_regtest() {
+        &AddressParams::ELEMENTS
+    } else {
+        return error_atom(env, "invalid_network");
+    };
+
+    let addr = Address::p2tr_tweaked(tweaked, Some(blinder), params);
+    let s = addr.to_string();
+
+    let mut out = NewBinary::new(env, s.len());
+    out.as_mut_slice().copy_from_slice(s.as_bytes());
+
+    ok_term(env, Binary::from(out).to_term(env))
+}
+
+/// Unblinds a single output of a raw Liquid transaction. Wraps
+/// `do_unblind_txout/2` for the common case where the caller has
+/// the whole tx (from `getrawtransaction`) rather than a
+/// pre-extracted TxOut binary.
+///
+/// `raw_tx_bin` is Elements-serialised transaction bytes.
+/// `vout_index` selects which output to unblind. `blinding_key_bin`
+/// is the 32-byte blinding privkey (may be `<<>>` for known-
+/// unconfidential outputs).
+#[rustler::nif]
+fn do_unblind_tx_output<'a>(
+    env: Env<'a>,
+    raw_tx_bin: Binary,
+    vout_index: u32,
+    blinding_key_bin: Binary,
+) -> Term<'a> {
+    let tx: Transaction = match deserialize(raw_tx_bin.as_slice()) {
+        Ok(t) => t,
+        Err(_) => return error_atom(env, "invalid_tx"),
+    };
+
+    let idx = vout_index as usize;
+
+    if idx >= tx.output.len() {
+        return error_atom(env, "vout_index_out_of_range");
+    }
+
+    let txout = &tx.output[idx];
 
     match (txout.value, txout.asset) {
         (Value::Explicit(value), Asset::Explicit(asset_id)) => {
