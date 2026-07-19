@@ -119,6 +119,7 @@ dependencies = [
  "base64",
  "elements",
  "rustler",
+ "secp256k1-zkp",
 ]
 
 [[package]]

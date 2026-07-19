@@ -1,13 +1,16 @@
-use elements::confidential::{Asset, Nonce, Value};
+use elements::confidential::{Asset, AssetBlindingFactor, Nonce, Value, ValueBlindingFactor};
 use elements::encode::{deserialize, serialize, Decodable};
 use elements::hashes::Hash;
 use elements::pset::PartiallySignedTransaction;
 use elements::sighash::{Prevouts, SchnorrSighashType, SighashCache};
 use elements::{
     AssetId, BlockHash, LockTime, OutPoint, Script, Sequence, Transaction, TxIn, TxInWitness,
-    TxOut, TxOutWitness, Txid,
+    TxOut, TxOutSecrets, TxOutWitness, Txid,
 };
 use rustler::{Binary, Encoder, Env, NewBinary, Term};
+use secp256k1_zkp::rand::rngs::OsRng;
+use secp256k1_zkp::Secp256k1;
+use std::collections::HashMap;
 
 /// Compute the BIP-341 Liquid Taproot key-path signature hash for
 /// the input at `input_index` of `tx`. Returns a 32-byte binary
@@ -390,6 +393,202 @@ fn build_test_tx() -> (Transaction, TxOut, [u8; 32]) {
     };
 
     (tx, prevout, [0x33u8; 32])
+}
+
+// --- PSET blinding (payout construction) ---
+
+/// One input's blinding secrets — required for the crate's PSET
+/// blinder to construct output range/surjection proofs against the
+/// input's confidential value/asset commitments.
+#[derive(rustler::NifMap)]
+pub struct InputSecret {
+    pub input_index: u32,
+    pub value: u64,
+    pub asset: Vec<u8>,
+    pub value_bf: Vec<u8>,
+    pub asset_bf: Vec<u8>,
+}
+
+/// One output's blinding factors — returned from `do_pset_blind`
+/// for each output the caller flagged with `save_output_indices`.
+/// Persist under `{final_txid, output_index}` so the next payout
+/// that spends this output can re-inject as an `InputSecret`.
+#[derive(rustler::NifMap)]
+pub struct OutputFactor {
+    pub output_index: u32,
+    pub value: u64,
+    pub asset: Vec<u8>,
+    pub value_bf: Vec<u8>,
+    pub asset_bf: Vec<u8>,
+}
+
+/// Blind every output marked for blinding in the PSET. Splits into
+/// two phases so the caller can recover factors for a chosen subset
+/// of outputs (typically: the change output going back to custody):
+///
+/// - Phase 1: for each `save_output_indices` entry, temporarily
+///   isolate that output as the only blindable one and call
+///   `blind_non_last` — returns the single output's `(abf, vbf)`.
+/// - Phase 2: mark the remaining blindable outputs and call
+///   `blind_last`, which balances the accumulated scalars from
+///   phase 1 so the resulting PSET verifies without a subsequent
+///   blinder.
+///
+/// Returns `{:ok, {blinded_psbt_b64, [OutputFactor]}}`. The factors
+/// list is in the same order as `save_output_indices`.
+///
+/// `input_secrets` must cover every input the PSET is spending —
+/// blinding math sums input value/asset blinding factors to balance
+/// against the outputs. A confidential input without secrets = we
+/// can't blind (we don't know what factors we're balancing against).
+#[rustler::nif]
+fn do_pset_blind<'a>(
+    env: Env<'a>,
+    psbt_b64: Binary,
+    input_secrets: Vec<InputSecret>,
+    save_output_indices: Vec<u32>,
+) -> Term<'a> {
+    let b64_str = match std::str::from_utf8(psbt_b64.as_slice()) {
+        Ok(s) => s,
+        Err(_) => return error_atom(env, "invalid_psbt_encoding"),
+    };
+
+    let bin =
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_str.trim()) {
+            Ok(b) => b,
+            Err(_) => return error_atom(env, "invalid_psbt_base64"),
+        };
+
+    let mut pset: PartiallySignedTransaction = match deserialize(&bin) {
+        Ok(p) => p,
+        Err(_) => return error_atom(env, "invalid_psbt"),
+    };
+
+    // Build the input secrets map for the crate's blinder.
+    let mut inp_txout_sec: HashMap<usize, TxOutSecrets> = HashMap::new();
+    for is in &input_secrets {
+        let asset_id = match AssetId::from_slice(&is.asset) {
+            Ok(a) => a,
+            Err(_) => return error_atom(env, "invalid_input_asset"),
+        };
+        let value_bf = match ValueBlindingFactor::from_slice(&is.value_bf) {
+            Ok(v) => v,
+            Err(_) => return error_atom(env, "invalid_input_value_bf"),
+        };
+        let asset_bf = match AssetBlindingFactor::from_slice(&is.asset_bf) {
+            Ok(a) => a,
+            Err(_) => return error_atom(env, "invalid_input_asset_bf"),
+        };
+        inp_txout_sec.insert(
+            is.input_index as usize,
+            TxOutSecrets {
+                asset: asset_id,
+                asset_bf,
+                value: is.value,
+                value_bf,
+            },
+        );
+    }
+
+    // Snapshot the current blinder_index for every blindable output so
+    // we can toggle marks across phases and restore at the end.
+    let all_blindable: Vec<usize> = pset
+        .outputs()
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.is_marked_for_blinding())
+        .map(|(i, _)| i)
+        .collect();
+
+    let originals: Vec<(usize, Option<u32>)> = all_blindable
+        .iter()
+        .map(|&i| (i, pset.outputs()[i].blinder_index))
+        .collect();
+
+    let save_set: Vec<usize> = save_output_indices.iter().map(|&x| x as usize).collect();
+    let last_set: Vec<usize> = all_blindable
+        .iter()
+        .filter(|i| !save_set.contains(i))
+        .cloned()
+        .collect();
+
+    let secp = Secp256k1::new();
+    let mut rng = OsRng;
+
+    let mut output_factors: Vec<OutputFactor> = Vec::with_capacity(save_set.len());
+
+    // Phase 1: blind each save-output alone so we get its factors.
+    for &save_idx in &save_set {
+        // Verify the index is actually a marked-for-blinding output.
+        if !all_blindable.contains(&save_idx) {
+            return error_atom(env, "save_index_not_blindable");
+        }
+
+        for (i, orig) in &originals {
+            pset.outputs_mut()[*i].blinder_index = if *i == save_idx { *orig } else { None };
+        }
+
+        let factors = match pset.blind_non_last(&mut rng, &secp, &inp_txout_sec) {
+            Ok(f) => f,
+            Err(_) => return error_atom(env, "blind_non_last_failed"),
+        };
+
+        if factors.len() != 1 {
+            return error_atom(env, "unexpected_factor_count");
+        }
+
+        let (abf, vbf) = factors.into_iter().next().unwrap();
+        let out = &pset.outputs()[save_idx];
+
+        let value = match out.amount {
+            Some(v) => v,
+            None => return error_atom(env, "missing_output_amount"),
+        };
+
+        let asset = match out.asset {
+            Some(a) => a.into_inner().to_byte_array().to_vec(),
+            None => return error_atom(env, "missing_output_asset"),
+        };
+
+        output_factors.push(OutputFactor {
+            output_index: save_idx as u32,
+            value,
+            asset,
+            value_bf: vbf.into_inner().as_ref().to_vec(),
+            asset_bf: abf.into_inner().as_ref().to_vec(),
+        });
+    }
+
+    // Phase 2: blind the remaining outputs with blind_last so accumulated
+    // scalars from phase 1 get consumed and the tx balances.
+    if !last_set.is_empty() {
+        for (i, orig) in &originals {
+            pset.outputs_mut()[*i].blinder_index =
+                if last_set.contains(i) { *orig } else { None };
+        }
+
+        if pset.blind_last(&mut rng, &secp, &inp_txout_sec).is_err() {
+            return error_atom(env, "blind_last_failed");
+        }
+    }
+
+    // Restore original blinder_index values for downstream consumers.
+    for (i, orig) in &originals {
+        pset.outputs_mut()[*i].blinder_index = *orig;
+    }
+
+    let bytes = serialize(&pset);
+    let b64_out = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+
+    let mut psbt_bin = NewBinary::new(env, b64_out.len());
+    psbt_bin.as_mut_slice().copy_from_slice(b64_out.as_bytes());
+
+    let tuple = rustler::types::tuple::make_tuple(
+        env,
+        &[Binary::from(psbt_bin).to_term(env), output_factors.encode(env)],
+    );
+
+    ok_term(env, tuple)
 }
 
 rustler::init!("Elixir.Ciggy");
