@@ -191,4 +191,43 @@ defmodule CiggyTest do
                Ciggy.attach_tap_key_sig("not-base64!!", 0, sig)
     end
   end
+
+  describe "unblind_txout/2 unconfidential path" do
+    setup do
+      # test_fixture returns a canonical minimal Elements tx +
+      # prevout — the prevout is unconfidential (Value::Explicit +
+      # Asset::Explicit) which is exactly the unconfidential-deposit
+      # path we need to cover.
+      {:ok, {_tx, prevout, _genesis}} = Ciggy.test_fixture()
+      {:ok, prevout: prevout}
+    end
+
+    test "returns explicit value + asset with zero blinding factors", %{prevout: prevout} do
+      assert {:ok, %{value: value, asset: asset, value_bf: vbf, asset_bf: abf}} =
+               Ciggy.unblind_txout(prevout, <<>>)
+
+      # From build_test_tx in lib.rs — prevout amount is 100_000
+      # with asset id 0x22 repeated 32 times.
+      assert value == 100_000
+      assert asset == :binary.copy(<<0x22>>, 32)
+      assert vbf == <<0::256>>
+      assert abf == <<0::256>>
+    end
+
+    test "ignores blinding_key for unconfidential outputs", %{prevout: prevout} do
+      key = :binary.copy(<<0x55>>, 32)
+      assert {:ok, out} = Ciggy.unblind_txout(prevout, key)
+      assert out.value == 100_000
+    end
+  end
+
+  describe "unblind_txout/2 input validation" do
+    test "rejects a non-binary txout" do
+      assert {:error, :invalid_input} = Ciggy.unblind_txout(nil, <<>>)
+    end
+
+    test "returns :invalid_txout on garbage bytes" do
+      assert {:error, :invalid_txout} = Ciggy.unblind_txout(<<0xFF, 0xFF, 0xFF>>, <<>>)
+    end
+  end
 end

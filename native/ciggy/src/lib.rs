@@ -591,4 +591,86 @@ fn do_pset_blind<'a>(
     ok_term(env, tuple)
 }
 
+/// Result of unblinding (or reading explicit fields from) a
+/// TxOut. `value_bf` + `asset_bf` are 32-byte zeros for
+/// unconfidential outputs.
+#[derive(rustler::NifMap)]
+pub struct UnblindedOutput {
+    pub value: u64,
+    pub asset: Vec<u8>,
+    pub value_bf: Vec<u8>,
+    pub asset_bf: Vec<u8>,
+}
+
+/// Reads the value/asset/blinding-factors of a Liquid transaction
+/// output. Handles two cases:
+///
+/// - **Unconfidential** (`Value::Explicit` + `Asset::Explicit`):
+///   returns the plaintext value + asset with 32-byte zero
+///   blinding factors. `blinding_key_bin` is ignored.
+/// - **Confidential** (`Value::Confidential` + `Asset::Confidential`):
+///   calls `TxOut::unblind` with the caller-provided blinding
+///   privkey (32 bytes) to recover `TxOutSecrets`. Returns
+///   `{:error, :blinding_key_required}` if the key is empty.
+///
+/// Persistence via `Blinding.store/3` on the Elixir side turns the
+/// returned `UnblindedOutput` into input secrets the next payout
+/// that spends this UTXO can feed to `pset_blind`.
+#[rustler::nif]
+fn do_unblind_txout<'a>(
+    env: Env<'a>,
+    txout_bin: Binary,
+    blinding_key_bin: Binary,
+) -> Term<'a> {
+    let txout: TxOut = match deserialize(txout_bin.as_slice()) {
+        Ok(t) => t,
+        Err(_) => return error_atom(env, "invalid_txout"),
+    };
+
+    match (txout.value, txout.asset) {
+        (Value::Explicit(value), Asset::Explicit(asset_id)) => {
+            let asset_bytes = asset_id.into_inner().to_byte_array().to_vec();
+            let zero = vec![0u8; 32];
+
+            let out = UnblindedOutput {
+                value,
+                asset: asset_bytes,
+                value_bf: zero.clone(),
+                asset_bf: zero,
+            };
+
+            ok_term(env, out.encode(env))
+        }
+
+        (Value::Confidential(_), Asset::Confidential(_)) => {
+            if blinding_key_bin.as_slice().is_empty() {
+                return error_atom(env, "blinding_key_required");
+            }
+
+            let sk = match secp256k1_zkp::SecretKey::from_slice(blinding_key_bin.as_slice()) {
+                Ok(k) => k,
+                Err(_) => return error_atom(env, "invalid_blinding_key"),
+            };
+
+            let secp = Secp256k1::new();
+
+            let secrets = match txout.unblind(&secp, sk) {
+                Ok(s) => s,
+                Err(_) => return error_atom(env, "unblind_failed"),
+            };
+
+            let out = UnblindedOutput {
+                value: secrets.value,
+                asset: secrets.asset.into_inner().to_byte_array().to_vec(),
+                value_bf: secrets.value_bf.into_inner().as_ref().to_vec(),
+                asset_bf: secrets.asset_bf.into_inner().as_ref().to_vec(),
+            };
+
+            ok_term(env, out.encode(env))
+        }
+
+        _ => error_atom(env, "mixed_confidentiality"),
+    }
+}
+
 rustler::init!("Elixir.Ciggy");
