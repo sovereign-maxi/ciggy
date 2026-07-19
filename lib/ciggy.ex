@@ -212,6 +212,54 @@ defmodule Ciggy do
   @spec do_unblind_txout(binary(), binary()) :: {:ok, map()} | {:error, atom()}
   def do_unblind_txout(_txout, _key), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc """
+  Same as `unblind_txout/2` but takes a whole raw Liquid transaction
+  + a `vout` index — pull the specific output from the tx before
+  unblinding. Convenience for the common deposit-observation path
+  where the caller has the raw tx from `getrawtransaction`.
+  """
+  @spec unblind_tx_output(binary(), non_neg_integer(), binary()) ::
+          {:ok, map()} | {:error, atom()}
+  def unblind_tx_output(raw_tx, vout_index, blinding_key)
+      when is_binary(raw_tx) and is_integer(vout_index) and vout_index >= 0 and
+             is_binary(blinding_key) do
+    case do_unblind_tx_output(raw_tx, vout_index, blinding_key) do
+      {:ok, map} -> {:ok, binarify_bytes(map, [:asset, :value_bf, :asset_bf])}
+      err -> err
+    end
+  end
+
+  def unblind_tx_output(_tx, _vout, _key), do: {:error, :invalid_input}
+
+  @spec do_unblind_tx_output(binary(), non_neg_integer(), binary()) ::
+          {:ok, map()} | {:error, atom()}
+  def do_unblind_tx_output(_tx, _vout, _key), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Confidential P2TR address for a Taproot-tweaked x-only pubkey +
+  blinding pubkey. `network` is one of `:liquid_mainnet`,
+  `:liquid_testnet`, `:elements_regtest`.
+
+  Returns the blech32 string (e.g. `"el1p..."`). The x-only pubkey
+  must ALREADY be Taproot-tweaked (BIP-341 `Q = P + t*G`) — this
+  NIF only encodes, it doesn't tweak.
+  """
+  @spec p2tr_ct_address(binary(), binary(), atom()) ::
+          {:ok, String.t()} | {:error, atom()}
+  def p2tr_ct_address(tweaked_x_only, blinding_pubkey, network)
+      when is_binary(tweaked_x_only) and byte_size(tweaked_x_only) == 32 and
+             is_binary(blinding_pubkey) and byte_size(blinding_pubkey) == 33 and
+             is_atom(network) do
+    do_p2tr_ct_address(tweaked_x_only, blinding_pubkey, network)
+  end
+
+  def p2tr_ct_address(_key, _blinder, _network), do: {:error, :invalid_input}
+
+  @spec do_p2tr_ct_address(binary(), binary(), atom()) ::
+          {:ok, String.t()} | {:error, atom()}
+  def do_p2tr_ct_address(_key, _blinder, _network),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   # Rust's Vec<u8> encodes as an Erlang list; convert the byte
   # fields back to binaries so downstream Elixir code doesn't have
   # to remember which fields came through the NIF layer.
