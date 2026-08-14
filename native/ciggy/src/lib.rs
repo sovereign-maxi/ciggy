@@ -30,7 +30,9 @@ use std::collections::HashMap;
 /// - `input_index`: 0-based index of the input being signed
 /// - `prevouts_bin`: list of serialised `TxOut` bytes, one per input in `tx`
 /// - `sighash_type_byte`: BIP-341 sighash type (0 = DEFAULT, 1 = ALL, ...)
-/// - `genesis_hash_bin`: 32-byte Liquid network genesis block hash
+/// - `genesis_hash_bin`: 32-byte Liquid network genesis block hash in
+///   consensus (internal) byte order — the byte-reversal of the
+///   conventional display hex.
 ///
 /// This wraps `elements::sighash::SighashCache::taproot_key_spend_signature_hash`
 /// — the canonical Liquid CT sighash implementation used by every
@@ -141,9 +143,9 @@ fn error_atom<'a>(env: Env<'a>, reason: &str) -> Term<'a> {
 /// signing round; attach signatures via `PSBT_IN_TAP_KEY_SIG` in the
 /// order returned.
 ///
-/// This is the primary entry point for TURBOS payout signing —
-/// takes a blinded PSBT (post-`blindpsbt`) and returns everything
-/// the signer needs to produce witness data.
+/// Primary entry point for payout signing pipelines — takes a
+/// blinded PSBT (post-`blindpsbt`) and returns everything the
+/// signer needs to produce witness data.
 #[rustler::nif]
 fn do_psbt_sighashes<'a>(
     env: Env<'a>,
@@ -572,8 +574,7 @@ fn do_pset_blind<'a>(
     // scalars from phase 1 get consumed and the tx balances.
     if !last_set.is_empty() {
         for (i, orig) in &originals {
-            pset.outputs_mut()[*i].blinder_index =
-                if last_set.contains(i) { *orig } else { None };
+            pset.outputs_mut()[*i].blinder_index = if last_set.contains(i) { *orig } else { None };
         }
 
         if pset.blind_last(&mut rng, &secp, &inp_txout_sec).is_err() {
@@ -594,7 +595,10 @@ fn do_pset_blind<'a>(
 
     let tuple = rustler::types::tuple::make_tuple(
         env,
-        &[Binary::from(psbt_bin).to_term(env), output_factors.encode(env)],
+        &[
+            Binary::from(psbt_bin).to_term(env),
+            output_factors.encode(env),
+        ],
     );
 
     ok_term(env, tuple)
@@ -626,11 +630,7 @@ pub struct UnblindedOutput {
 /// returned `UnblindedOutput` into input secrets the next payout
 /// that spends this UTXO can feed to `pset_blind`.
 #[rustler::nif]
-fn do_unblind_txout<'a>(
-    env: Env<'a>,
-    txout_bin: Binary,
-    blinding_key_bin: Binary,
-) -> Term<'a> {
+fn do_unblind_txout<'a>(env: Env<'a>, txout_bin: Binary, blinding_key_bin: Binary) -> Term<'a> {
     let txout: TxOut = match deserialize(txout_bin.as_slice()) {
         Ok(t) => t,
         Err(_) => return error_atom(env, "invalid_txout"),
@@ -688,11 +688,11 @@ fn do_unblind_txout<'a>(
 /// address string (`el1...`, `tel1...`, or similar).
 ///
 /// The x-only pubkey MUST already be Taproot-tweaked (i.e. the
-/// output of BIP-341's `Q = P + t*G` — the same value TURBOS's
-/// existing `Turbos.Federation.Taproot.derive/2` uses as the
-/// witness program). The blinding pubkey is a 33-byte compressed
-/// secp256k1 pubkey derived per-address from a SLIP-77-style
-/// blinding master key.
+/// output of BIP-341's `Q = P + t*G` — the same value used as the
+/// witness program in the corresponding non-confidential P2TR
+/// address). The blinding pubkey is a 33-byte compressed secp256k1
+/// pubkey derived per-address from a SLIP-77-style blinding master
+/// key.
 #[rustler::nif]
 fn do_p2tr_ct_address<'a>(
     env: Env<'a>,
