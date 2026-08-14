@@ -29,7 +29,17 @@ defmodule Ciggy do
   - **Liquid testnet**: `a771da8e52ee6ad581ed1e9a99825e5b3b7992225534d75d4d31f38b1eb03e01`
   - **Elements regtest**: varies per instance (query `elementsd getblockhash 0`)
 
-  Callers pass the hash as a raw 32-byte binary.
+  Those are the conventional DISPLAY-hex forms. The binary passed to
+  the NIF must be in CONSENSUS (internal) byte order — the byte
+  reversal of the display hex. Passing display-hex bytes unreversed
+  produces sighashes that `elementsd` rejects. Decode and reverse:
+
+      genesis =
+        "14662758...6003"
+        |> Base.decode16!(case: :mixed)
+        |> :binary.bin_to_list()
+        |> Enum.reverse()
+        |> :binary.list_to_bin()
   """
 
   use Rustler,
@@ -48,7 +58,9 @@ defmodule Ciggy do
   - `sighash_type` — BIP-341 sighash type byte (default `0x00`,
     all `0x01`, none `0x02`, single `0x03`, and their `_anyonecanpay`
     variants at `0x81` / `0x82` / `0x83`)
-  - `genesis_hash` — 32-byte network genesis block hash
+  - `genesis_hash` — 32-byte network genesis block hash in CONSENSUS
+    (internal) byte order — the byte-reversal of the conventional
+    display hex. See the moduledoc's Genesis hashes section.
 
   Returns `{:ok, sighash}` where `sighash` is a 32-byte binary, or
   `{:error, reason}` on decode / parameter / computation failure.
@@ -267,7 +279,7 @@ defmodule Ciggy do
     Enum.reduce(fields, map, fn field, acc ->
       case Map.get(acc, field) do
         list when is_list(list) -> Map.put(acc, field, :binary.list_to_bin(list))
-        _ -> acc
+        _other -> acc
       end
     end)
   end

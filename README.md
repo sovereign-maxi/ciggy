@@ -1,8 +1,10 @@
 # Ciggy
 
-**Because sometimes you just need one.**
+Because sometimes you just need one.
 
 Elixir NIF bindings for Liquid Confidential Transaction sighash computation.
+
+Source: [github.com/sovereign-maxi/ciggy](https://github.com/sovereign-maxi/ciggy)
 
 Built with [Rustler](https://github.com/rustler-elixir/rustler) on top of the
 [`elements`](https://crates.io/crates/elements) crate — the canonical Liquid
@@ -85,7 +87,13 @@ Add as a path dependency in your `mix.exs`:
 |---|---|
 | `taproot_key_spend_sighash/5` | Compute the BIP-341 Liquid Taproot key-path sighash for a specific input |
 | `psbt_sighashes/3` | Extract tx + prevouts from a base64 PSET and compute the sighash for every input |
+| `attach_tap_key_sig/3` | Attach a 64-byte BIP-340 Schnorr signature as `PSBT_IN_TAP_KEY_SIG` on the given input |
+| `pset_blind/3` | Blind a PSET's outputs in two phases and return the blinding factors for a chosen subset (typically the change output) |
+| `unblind_txout/2` | Recover value + asset + blinding factors from a serialised `TxOut` given its blinding privkey |
+| `unblind_tx_output/3` | Same as `unblind_txout/2` but pulls the output at `vout_index` from a raw transaction first |
+| `p2tr_ct_address/3` | Encode a confidential P2TR (blech32) address from a Taproot-tweaked x-only pubkey + blinding pubkey |
 | `test_fixture/0` | Canonical serialised bytes for a minimal Liquid tx — exercises the sighash pipeline without external fixtures |
+| `test_psbt_fixture/0` | Canonical serialised bytes for a minimal valid Liquid PSET — exercises the PSET codepath in tests |
 | `ensure_loaded!/0` | Assert the NIF library is available (raises on failure) |
 
 All functions return `{:ok, result}` on success or `{:error, reason}` on
@@ -122,4 +130,4 @@ mix test
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
