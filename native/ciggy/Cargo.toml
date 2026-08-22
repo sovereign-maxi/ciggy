@@ -6,7 +6,9 @@ edition = "2021"
 [lib]
 name = "ciggy"
 path = "src/lib.rs"
-crate-type = ["cdylib"]
+# "rlib" alongside "cdylib" so `cargo test` can link the unit-test
+# harness; the NIF artifact shipped to the BEAM is still the cdylib.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rustler = "=0.37.0"

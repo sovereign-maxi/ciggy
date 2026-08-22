@@ -285,6 +285,83 @@ defmodule Ciggy do
   end
 
   @doc """
+  Builds a minimal Liquid PSET from explicit input + output specs and
+  returns it base64-encoded.
+
+  ## Arguments
+
+  - `inputs` — list of `%{prev_txid, vout, value, asset}` maps.
+    `prev_txid` is the 64-char display-hex txid, `asset` the 64-char
+    display-hex asset id, `value` the explicit prevout value.
+  - `outputs` — list of `%{value, asset}` maps with an optional
+    `:address`. Address outputs carry the blinding pubkey decoded
+    from their confidential address and are marked `blinder_index: 0`
+    (the shape elementsd's `createpsbt` produces); an output without
+    `:address` becomes the fee output (empty scriptPubKey).
+
+  The witness_utxo scriptPubKeys are deterministic synthetic
+  P2TR-shaped scripts, not real custody scripts — this constructor
+  exists for test/dev harnesses (e.g. `Elements.Fake`) that need a
+  spec-accurate PSET without an elementsd. It is NOT a replacement
+  for elementsd's `createpsbt` in the production payout pipeline.
+
+  Returns `{:ok, psbt_b64}` or `{:error, reason}`.
+  """
+  @spec create_pset([map()], [map()]) :: {:ok, binary()} | {:error, atom()}
+  def create_pset([_first_input | _rest_inputs] = inputs, [_first_output | _rest_outputs] = outputs)
+      when is_list(inputs) and is_list(outputs) do
+    # The NIF's map decoder wants every key present — fee outputs
+    # carry `address: nil` explicitly.
+    normalised = Enum.map(outputs, &Map.put_new(&1, :address, nil))
+    do_create_pset(inputs, normalised)
+  end
+
+  def create_pset(_inputs, _outputs), do: {:error, :invalid_input}
+
+  @spec do_create_pset([map()], [map()]) :: {:ok, binary()} | {:error, atom()}
+  def do_create_pset(_inputs, _outputs), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Decodes a base64 PSET's declared inputs and outputs.
+
+  Returns `{:ok, %{outputs: [...], inputs: [...]}}`:
+
+  - each output is `%{vout, address, fee, value, asset}` — `address`
+    is the reconstructed address string (confidential when the PSET
+    carries the output's blinding pubkey), or `nil` for fee outputs
+    and non-standard scripts; `value` is the declared amount as an
+    integer, `:confidential` when only the blinded commitment is
+    present, or `:unknown`; `asset` is the 64-char lowercase
+    display-hex asset id (the elementsd convention), `:confidential`,
+    or `:unknown`.
+  - each input is `%{prev_txid, prev_vout, value, asset}` —
+    `prev_txid` is the display-hex txid of the output being spent
+    and `prev_vout` its index, both read from the PSET's unsigned
+    transaction; `value`/`asset` follow the same conventions as
+    outputs, read from the input's witness_utxo (`:unknown` when
+    absent).
+
+  Blinded PSETs keep their declared `amount`/`asset` output fields
+  alongside the blinding commitments, so explicit values come back
+  for blinded artifacts too — that is what lets a verifier check a
+  blinded payout PSET against the authorised payout.
+
+  `network` is one of `:liquid_mainnet`, `:liquid_testnet`,
+  `:elements_regtest` — used to reconstruct output addresses.
+  """
+  @spec pset_outputs(binary(), :liquid_mainnet | :liquid_testnet | :elements_regtest) ::
+          {:ok, map()} | {:error, atom()}
+  def pset_outputs(psbt_b64, network)
+      when is_binary(psbt_b64) and network in [:liquid_mainnet, :liquid_testnet, :elements_regtest] do
+    do_pset_outputs(psbt_b64, network)
+  end
+
+  def pset_outputs(_psbt, _network), do: {:error, :invalid_input}
+
+  @spec do_pset_outputs(binary(), atom()) :: {:ok, map()} | {:error, atom()}
+  def do_pset_outputs(_psbt, _network), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
   Test-only: returns `{:ok, {tx_bin, prevout_bin, genesis_hash}}`
   — canonical Elements-serialised bytes for a minimal Liquid
   Taproot key-path spend. Use in tests to exercise
