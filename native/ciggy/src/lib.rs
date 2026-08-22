@@ -1,8 +1,9 @@
 use elements::address::AddressParams;
 use elements::confidential::{Asset, AssetBlindingFactor, Nonce, Value, ValueBlindingFactor};
 use elements::encode::{deserialize, serialize, Decodable};
-use elements::hashes::Hash;
-use elements::pset::PartiallySignedTransaction;
+use elements::hashes::hex::{DisplayHex, FromHex};
+use elements::hashes::{sha256, Hash};
+use elements::pset::{Output as PsetOutput, PartiallySignedTransaction};
 use elements::schnorr::{TapTweak, XOnlyPublicKey};
 use elements::secp256k1_zkp::PublicKey;
 use elements::sighash::{Prevouts, SchnorrSighashType, SighashCache};
@@ -11,11 +12,23 @@ use elements::{
     TxInWitness, TxOut, TxOutSecrets, TxOutWitness, Txid,
 };
 use rustler::{Atom, Binary, Encoder, Env, NewBinary, Term};
+use std::str::FromStr;
 
 rustler::atoms! {
     liquid_mainnet,
     liquid_testnet,
     elements_regtest,
+    confidential,
+    unknown,
+    vout,
+    address,
+    fee,
+    value,
+    asset,
+    outputs,
+    inputs,
+    prev_txid,
+    prev_vout,
 }
 use secp256k1_zkp::rand::rngs::OsRng;
 use secp256k1_zkp::Secp256k1;
@@ -348,6 +361,46 @@ fn ok_term<'a>(env: Env<'a>, value: Term<'a>) -> Term<'a> {
     rustler::types::tuple::make_tuple(env, &[ok, value])
 }
 
+// Resolves the network atom to the crate's address parameters.
+fn network_params(network: Atom) -> Option<&'static AddressParams> {
+    if network == liquid_mainnet() {
+        Some(&AddressParams::LIQUID)
+    } else if network == liquid_testnet() {
+        Some(&AddressParams::LIQUID_TESTNET)
+    } else if network == elements_regtest() {
+        Some(&AddressParams::ELEMENTS)
+    } else {
+        None
+    }
+}
+
+// Parses a 64-char display-hex asset id (the elementsd / Liquid
+// explorer convention) into an `AssetId`. Display hex is the byte
+// reversal of the consensus (wire) byte order the crate stores —
+// the same convention `Txid` display parsing follows.
+fn asset_from_display_hex(s: &str) -> Result<AssetId, ()> {
+    let mut bytes = Vec::<u8>::from_hex(s).map_err(|_| ())?;
+    if bytes.len() != 32 {
+        return Err(());
+    }
+    bytes.reverse();
+    AssetId::from_slice(&bytes).map_err(|_| ())
+}
+
+// Inverse of `asset_from_display_hex`: consensus bytes → display hex.
+fn asset_display_hex(asset: &AssetId) -> String {
+    let mut bytes = asset.into_inner().to_byte_array().to_vec();
+    bytes.reverse();
+    format!("{}", bytes.as_hex())
+}
+
+// Renders a string term (Erlang binary) for the NIF return value.
+fn str_term<'a>(env: Env<'a>, s: &str) -> Term<'a> {
+    let mut bin = NewBinary::new(env, s.len());
+    bin.as_mut_slice().copy_from_slice(s.as_bytes());
+    Binary::from(bin).to_term(env)
+}
+
 // Builds the shared minimal tx + prevout used by both test_fixture
 // and test_psbt_fixture. Deterministic so tests can assert stable
 // output.
@@ -604,6 +657,364 @@ fn do_pset_blind<'a>(
     ok_term(env, tuple)
 }
 
+// --- PSET construction + output inspection (payout verification) ---
+
+/// One input spec for `do_create_pset`. `prev_txid` is the 64-char
+/// display-hex txid; `asset` the 64-char display-hex asset id.
+#[derive(rustler::NifMap)]
+pub struct CreatePsetInput {
+    pub prev_txid: String,
+    pub vout: u32,
+    pub value: u64,
+    pub asset: String,
+}
+
+/// One output spec for `do_create_pset`. A `None` address builds a
+/// fee output (empty scriptPubKey — the Elements fee convention).
+#[derive(rustler::NifMap)]
+pub struct CreatePsetOutput {
+    pub address: Option<String>,
+    pub value: u64,
+    pub asset: String,
+}
+
+/// Field state for a decoded PSET value or asset id: the PSET may
+/// carry the explicit (declared) form, only the blinded commitment,
+/// or neither.
+#[derive(Debug, PartialEq)]
+pub enum Field<T> {
+    Explicit(T),
+    Confidential,
+    Unknown,
+}
+
+/// One decoded PSET output — declared fields plus the reconstructed
+/// address. Blinded PSETs keep the declared `amount`/`asset` output
+/// fields alongside their commitments, so the explicit variants fire
+/// for blinded artifacts too.
+#[derive(Debug, PartialEq)]
+pub struct OutputInfo {
+    pub vout: u32,
+    pub address: Option<String>,
+    pub fee: bool,
+    pub value: Field<u64>,
+    pub asset: Field<String>,
+}
+
+/// One decoded PSET input — the spent prevout plus whatever the
+/// witness_utxo reveals.
+#[derive(Debug, PartialEq)]
+pub struct InputInfo {
+    pub prev_txid: String,
+    pub prev_vout: u32,
+    pub value: Field<u64>,
+    pub asset: Field<String>,
+}
+
+/// Builds a minimal Liquid PSET from explicit input + output specs
+/// and returns it base64-encoded. Address outputs carry the blinding
+/// pubkey decoded from their confidential address and are marked
+/// with `blinder_index` so downstream blinders pick them up, the
+/// same shape elementsd's `createpsbt` produces.
+///
+/// The witness_utxo scriptPubKeys are deterministic synthetic
+/// P2TR-shaped scripts, not real custody scripts: this constructor
+/// exists for test/dev harnesses that need a spec-accurate PSET
+/// without an elementsd. The sighash commits to prevout scripts, so
+/// they must be stable for a given prevout — their concrete shape is
+/// irrelevant to every consumer of this constructor.
+fn build_pset(
+    inputs: &[CreatePsetInput],
+    outputs: &[CreatePsetOutput],
+) -> Result<String, &'static str> {
+    if inputs.is_empty() {
+        return Err("no_inputs");
+    }
+    if outputs.is_empty() {
+        return Err("no_outputs");
+    }
+
+    let mut pset_outputs: Vec<PsetOutput> = Vec::with_capacity(outputs.len());
+    for out in outputs {
+        let asset_id = asset_from_display_hex(&out.asset).map_err(|_| "invalid_output_asset")?;
+
+        let pset_out = match &out.address {
+            Some(addr_str) => {
+                let addr = Address::from_str(addr_str).map_err(|_| "invalid_address")?;
+                let mut o = PsetOutput::new_explicit(
+                    addr.script_pubkey(),
+                    out.value,
+                    asset_id,
+                    addr.blinding_pubkey
+                        .map(|inner| elements::bitcoin::PublicKey {
+                            inner,
+                            compressed: true,
+                        }),
+                );
+                o.blinder_index = Some(0);
+                o
+            }
+            None => PsetOutput::new_explicit(Script::new(), out.value, asset_id, None),
+        };
+
+        pset_outputs.push(pset_out);
+    }
+
+    let mut txins: Vec<TxIn> = Vec::with_capacity(inputs.len());
+    let mut prevouts: Vec<TxOut> = Vec::with_capacity(inputs.len());
+    for inp in inputs {
+        let txid = Txid::from_str(&inp.prev_txid).map_err(|_| "invalid_prev_txid")?;
+        let asset_id = asset_from_display_hex(&inp.asset).map_err(|_| "invalid_input_asset")?;
+
+        txins.push(TxIn {
+            previous_output: OutPoint {
+                txid,
+                vout: inp.vout,
+            },
+            is_pegin: false,
+            script_sig: Script::new(),
+            sequence: Sequence::MAX,
+            asset_issuance: Default::default(),
+            witness: TxInWitness::default(),
+        });
+
+        prevouts.push(TxOut {
+            asset: Asset::Explicit(asset_id),
+            value: Value::Explicit(inp.value),
+            nonce: Nonce::Null,
+            script_pubkey: synth_prevout_script(&inp.prev_txid, inp.vout),
+            witness: TxOutWitness::default(),
+        });
+    }
+
+    let txouts: Vec<TxOut> = pset_outputs.iter().map(|o| o.to_txout()).collect();
+    let tx = Transaction {
+        version: 2,
+        lock_time: LockTime::ZERO,
+        input: txins,
+        output: txouts,
+    };
+
+    let mut pset = PartiallySignedTransaction::from_tx(tx);
+    // `from_tx` derives the output maps via `Output::from_txout`,
+    // which drops the blinding pubkey for null-nonce txouts — swap
+    // the hand-built maps back in so the blinding metadata survives.
+    // Counts are identical by construction (one map per tx output).
+    pset.outputs_mut().clone_from_slice(&pset_outputs);
+    for (i, prevout) in prevouts.into_iter().enumerate() {
+        pset.inputs_mut()[i].witness_utxo = Some(prevout);
+    }
+
+    let bytes = serialize(&pset);
+    Ok(base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        &bytes,
+    ))
+}
+
+// Deterministic P2TR-shaped scriptPubKey standing in for a real
+// custody prevout script — see `build_pset`.
+fn synth_prevout_script(prev_txid_display: &str, vout: u32) -> Script {
+    let mut data = b"ciggy-create-pset-prevout:".to_vec();
+    data.extend_from_slice(prev_txid_display.as_bytes());
+    data.extend_from_slice(&vout.to_le_bytes());
+    let digest = sha256::Hash::hash(&data);
+    let mut spk = vec![0x51, 0x20];
+    spk.extend_from_slice(&digest.to_byte_array());
+    Script::from(spk)
+}
+
+// Decodes a base64 PSET into per-output + per-input summaries.
+fn inspect_pset(
+    psbt_b64: &str,
+    params: &'static AddressParams,
+) -> Result<(Vec<OutputInfo>, Vec<InputInfo>), &'static str> {
+    let bin = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, psbt_b64.trim())
+        .map_err(|_| "invalid_psbt_base64")?;
+
+    let pset: PartiallySignedTransaction = deserialize(&bin).map_err(|_| "invalid_psbt")?;
+
+    let out_infos = pset
+        .outputs()
+        .iter()
+        .enumerate()
+        .map(|(idx, out)| {
+            let is_fee = out.script_pubkey.is_empty();
+
+            let address = if is_fee {
+                None
+            } else {
+                Address::from_script(
+                    &out.script_pubkey,
+                    out.blinding_key.as_ref().map(|pk| pk.inner),
+                    params,
+                )
+                .map(|a| a.to_string())
+            };
+
+            let value = if let Some(v) = out.amount {
+                Field::Explicit(v)
+            } else if out.amount_comm.is_some() {
+                Field::Confidential
+            } else {
+                Field::Unknown
+            };
+
+            let asset = if let Some(a) = &out.asset {
+                Field::Explicit(asset_display_hex(a))
+            } else if out.asset_comm.is_some() {
+                Field::Confidential
+            } else {
+                Field::Unknown
+            };
+
+            OutputInfo {
+                vout: idx as u32,
+                address,
+                fee: is_fee,
+                value,
+                asset,
+            }
+        })
+        .collect();
+
+    let unsigned_tx = pset.extract_tx().map_err(|_| "invalid_psbt")?;
+
+    let inp_infos = pset
+        .inputs()
+        .iter()
+        .zip(unsigned_tx.input.iter())
+        .map(|(inp, txin)| {
+            let (value, asset) = match &inp.witness_utxo {
+                Some(txout) => (
+                    match txout.value {
+                        Value::Explicit(v) => Field::Explicit(v),
+                        Value::Confidential(_) => Field::Confidential,
+                        Value::Null => Field::Unknown,
+                    },
+                    match txout.asset {
+                        Asset::Explicit(a) => Field::Explicit(asset_display_hex(&a)),
+                        Asset::Confidential(_) => Field::Confidential,
+                        Asset::Null => Field::Unknown,
+                    },
+                ),
+                None => (Field::Unknown, Field::Unknown),
+            };
+
+            InputInfo {
+                prev_txid: txin.previous_output.txid.to_string(),
+                prev_vout: txin.previous_output.vout,
+                value,
+                asset,
+            }
+        })
+        .collect();
+
+    Ok((out_infos, inp_infos))
+}
+
+fn field_term_u64<'a>(env: Env<'a>, f: &Field<u64>) -> Term<'a> {
+    match f {
+        Field::Explicit(v) => v.encode(env),
+        Field::Confidential => confidential().to_term(env),
+        Field::Unknown => unknown().to_term(env),
+    }
+}
+
+fn field_term_str<'a>(env: Env<'a>, f: &Field<String>) -> Term<'a> {
+    match f {
+        Field::Explicit(s) => str_term(env, s),
+        Field::Confidential => confidential().to_term(env),
+        Field::Unknown => unknown().to_term(env),
+    }
+}
+
+fn output_info_term<'a>(env: Env<'a>, o: &OutputInfo) -> Term<'a> {
+    let addr_term = match &o.address {
+        Some(a) => str_term(env, a),
+        None => rustler::types::atom::nil().to_term(env),
+    };
+
+    Term::map_new(env)
+        .map_put(vout(), o.vout)
+        .expect("map_put vout")
+        .map_put(address(), addr_term)
+        .expect("map_put address")
+        .map_put(fee(), o.fee)
+        .expect("map_put fee")
+        .map_put(value(), field_term_u64(env, &o.value))
+        .expect("map_put value")
+        .map_put(asset(), field_term_str(env, &o.asset))
+        .expect("map_put asset")
+}
+
+fn input_info_term<'a>(env: Env<'a>, i: &InputInfo) -> Term<'a> {
+    Term::map_new(env)
+        .map_put(prev_txid(), str_term(env, &i.prev_txid))
+        .expect("map_put prev_txid")
+        .map_put(prev_vout(), i.prev_vout)
+        .expect("map_put prev_vout")
+        .map_put(value(), field_term_u64(env, &i.value))
+        .expect("map_put value")
+        .map_put(asset(), field_term_str(env, &i.asset))
+        .expect("map_put asset")
+}
+
+/// Builds a minimal Liquid PSET from explicit input + output specs.
+/// Returns `{:ok, psbt_b64}`. See `build_pset` for the witness_utxo
+/// script caveat — this is a test/dev-harness constructor, not a
+/// replacement for elementsd's `createpsbt` in the payout pipeline.
+#[rustler::nif]
+fn do_create_pset<'a>(
+    env: Env<'a>,
+    inputs: Vec<CreatePsetInput>,
+    outputs: Vec<CreatePsetOutput>,
+) -> Term<'a> {
+    match build_pset(&inputs, &outputs) {
+        Ok(b64) => ok_term(env, str_term(env, &b64)),
+        Err(reason) => error_atom(env, reason),
+    }
+}
+
+/// Decodes a base64 PSET's declared inputs and outputs. Returns
+/// `{:ok, %{outputs: [...], inputs: [...]}}` where each output is
+/// `%{vout, address, fee, value, asset}` and each input
+/// `%{prev_txid, prev_vout, value, asset}` — the prevout read from
+/// the PSET's unsigned transaction (display-hex txid). Values are
+/// integers, `:confidential` (only the blinded commitment is
+/// present), or `:unknown`; assets are 64-char display-hex strings,
+/// `:confidential`, or `:unknown`. `address` is the reconstructed
+/// (confidential when the PSET carries the blinding pubkey) address
+/// string, or nil for fee outputs and non-standard scripts.
+#[rustler::nif]
+fn do_pset_outputs<'a>(env: Env<'a>, psbt_b64: Binary, network: Atom) -> Term<'a> {
+    let b64_str = match std::str::from_utf8(psbt_b64.as_slice()) {
+        Ok(s) => s,
+        Err(_) => return error_atom(env, "invalid_psbt_encoding"),
+    };
+
+    let params = match network_params(network) {
+        Some(p) => p,
+        None => return error_atom(env, "invalid_network"),
+    };
+
+    let (out_infos, inp_infos) = match inspect_pset(b64_str, params) {
+        Ok(v) => v,
+        Err(reason) => return error_atom(env, reason),
+    };
+
+    let output_terms: Vec<Term> = out_infos.iter().map(|o| output_info_term(env, o)).collect();
+    let input_terms: Vec<Term> = inp_infos.iter().map(|i| input_info_term(env, i)).collect();
+
+    let top = Term::map_new(env)
+        .map_put(outputs(), output_terms)
+        .expect("map_put outputs")
+        .map_put(inputs(), input_terms)
+        .expect("map_put inputs");
+
+    ok_term(env, top)
+}
+
 /// Result of unblinding (or reading explicit fields from) a
 /// TxOut. `value_bf` + `asset_bf` are 32-byte zeros for
 /// unconfidential outputs.
@@ -722,14 +1133,9 @@ fn do_p2tr_ct_address<'a>(
         Err(_) => return error_atom(env, "invalid_blinding_pubkey"),
     };
 
-    let params: &'static AddressParams = if network == liquid_mainnet() {
-        &AddressParams::LIQUID
-    } else if network == liquid_testnet() {
-        &AddressParams::LIQUID_TESTNET
-    } else if network == elements_regtest() {
-        &AddressParams::ELEMENTS
-    } else {
-        return error_atom(env, "invalid_network");
+    let params: &'static AddressParams = match network_params(network) {
+        Some(p) => p,
+        None => return error_atom(env, "invalid_network"),
     };
 
     let addr = Address::p2tr_tweaked(tweaked, Some(blinder), params);
@@ -817,3 +1223,229 @@ fn do_unblind_tx_output<'a>(
 }
 
 rustler::init!("Elixir.Ciggy");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elements::address::AddressParams;
+    use elements::schnorr::TapTweak;
+    use secp256k1_zkp::rand::rngs::OsRng;
+    use secp256k1_zkp::{Secp256k1, SecretKey};
+
+    const USDT: &str = "ce091c998b83c78bb71a632313ba3760f1763d9cfcffae02258ffa9865a37bd2";
+    const LBTC: &str = "6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d";
+    const TXID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TXID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn decode_pset(b64: &str) -> PartiallySignedTransaction {
+        let bin = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap();
+        deserialize(&bin).unwrap()
+    }
+
+    fn ct_address() -> String {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[1u8; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk);
+        let (x_only, _) = pk.x_only_public_key();
+        let blinder_sk = SecretKey::from_slice(&[2u8; 32]).unwrap();
+        let blinder = PublicKey::from_secret_key(&secp, &blinder_sk);
+
+        Address::p2tr_tweaked(
+            x_only.dangerous_assume_tweaked(),
+            Some(blinder),
+            &AddressParams::ELEMENTS,
+        )
+        .to_string()
+    }
+
+    fn bare_address() -> String {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk);
+        let (x_only, _) = pk.x_only_public_key();
+
+        Address::p2tr_tweaked(
+            x_only.dangerous_assume_tweaked(),
+            None,
+            &AddressParams::ELEMENTS,
+        )
+        .to_string()
+    }
+
+    fn sample_inputs() -> Vec<CreatePsetInput> {
+        vec![
+            CreatePsetInput {
+                prev_txid: TXID_A.to_string(),
+                vout: 0,
+                value: 200_000_000,
+                asset: USDT.to_string(),
+            },
+            CreatePsetInput {
+                prev_txid: TXID_B.to_string(),
+                vout: 1,
+                value: 10_000_000,
+                asset: LBTC.to_string(),
+            },
+        ]
+    }
+
+    fn sample_outputs() -> Vec<CreatePsetOutput> {
+        vec![
+            CreatePsetOutput {
+                address: Some(ct_address()),
+                value: 100_000_000,
+                asset: USDT.to_string(),
+            },
+            CreatePsetOutput {
+                address: Some(bare_address()),
+                value: 100_000_000,
+                asset: USDT.to_string(),
+            },
+            CreatePsetOutput {
+                address: None,
+                value: 12_810,
+                asset: LBTC.to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn asset_display_hex_roundtrips_display_form() {
+        // The convention every caller compares against: L-BTC's
+        // canonical display id must come back byte-for-byte.
+        let id = asset_from_display_hex(LBTC).unwrap();
+        assert_eq!(asset_display_hex(&id), LBTC);
+        assert_eq!(id, AssetId::LIQUID_BTC);
+
+        let usdt = asset_from_display_hex(USDT).unwrap();
+        assert_eq!(asset_display_hex(&usdt), USDT);
+    }
+
+    #[test]
+    fn asset_from_display_hex_rejects_garbage() {
+        assert!(asset_from_display_hex("not-hex").is_err());
+        assert!(asset_from_display_hex("abcd").is_err());
+    }
+
+    #[test]
+    fn build_pset_produces_decodable_pset() {
+        let b64 = build_pset(&sample_inputs(), &sample_outputs()).unwrap();
+        let pset = decode_pset(&b64);
+
+        assert_eq!(pset.inputs().len(), 2);
+        assert_eq!(pset.outputs().len(), 3);
+
+        // Declared fields + blinding metadata on the confidential
+        // address output; none on the bare-address output.
+        assert_eq!(pset.outputs()[0].amount, Some(100_000_000));
+        assert!(pset.outputs()[0].blinding_key.is_some());
+        assert!(pset.outputs()[0].blinder_index.is_some());
+        assert!(pset.outputs()[1].blinding_key.is_none());
+        assert!(pset.outputs()[2].script_pubkey.is_empty());
+
+        let tx = pset.extract_tx().unwrap();
+        assert_eq!(tx.input.len(), 2);
+        assert_eq!(tx.output.len(), 3);
+
+        let w0 = pset.inputs()[0].witness_utxo.clone().unwrap();
+        assert_eq!(w0.value, Value::Explicit(200_000_000));
+        assert_eq!(
+            w0.asset,
+            Asset::Explicit(asset_from_display_hex(USDT).unwrap())
+        );
+    }
+
+    #[test]
+    fn build_pset_rejects_bad_specs() {
+        assert!(build_pset(&[], &sample_outputs()).is_err());
+        assert!(build_pset(&sample_inputs(), &[]).is_err());
+
+        let mut bad_addr = sample_outputs();
+        bad_addr[0].address = Some("ert1qq...not-an-address".to_string());
+        assert!(build_pset(&sample_inputs(), &bad_addr).is_err());
+
+        let mut bad_asset = sample_outputs();
+        bad_asset[0].asset = "zz".to_string();
+        assert!(build_pset(&sample_inputs(), &bad_asset).is_err());
+
+        let mut bad_txid = sample_inputs();
+        bad_txid[0].prev_txid = "seed-utxo-1".to_string();
+        assert!(build_pset(&bad_txid, &sample_outputs()).is_err());
+    }
+
+    #[test]
+    fn inspect_pset_reads_declared_fields_and_addresses() {
+        let b64 = build_pset(&sample_inputs(), &sample_outputs()).unwrap();
+        let (outs, ins) = inspect_pset(&b64, &AddressParams::ELEMENTS).unwrap();
+
+        assert_eq!(outs.len(), 3);
+        assert_eq!(
+            outs[0],
+            OutputInfo {
+                vout: 0,
+                address: Some(ct_address()),
+                fee: false,
+                value: Field::Explicit(100_000_000),
+                asset: Field::Explicit(USDT.to_string()),
+            }
+        );
+        assert_eq!(outs[1].address, Some(bare_address()));
+        assert_eq!(outs[1].asset, Field::Explicit(USDT.to_string()));
+        assert!(outs[2].fee);
+        assert_eq!(outs[2].address, None);
+        assert_eq!(outs[2].value, Field::Explicit(12_810));
+        assert_eq!(outs[2].asset, Field::Explicit(LBTC.to_string()));
+
+        assert_eq!(ins.len(), 2);
+        assert_eq!(ins[0].prev_txid, TXID_A);
+        assert_eq!(ins[0].prev_vout, 0);
+        assert_eq!(ins[0].value, Field::Explicit(200_000_000));
+        assert_eq!(ins[0].asset, Field::Explicit(USDT.to_string()));
+        assert_eq!(ins[1].prev_txid, TXID_B);
+        assert_eq!(ins[1].prev_vout, 1);
+        assert_eq!(ins[1].value, Field::Explicit(10_000_000));
+        assert_eq!(ins[1].asset, Field::Explicit(LBTC.to_string()));
+    }
+
+    #[test]
+    fn blinded_pset_keeps_declared_output_fields() {
+        // The invariant the payout verification gate relies on:
+        // blinding adds commitments but leaves the declared
+        // amount/asset/script/blinding-key fields in place.
+        let b64 = build_pset(&sample_inputs(), &sample_outputs()).unwrap();
+        let mut pset = decode_pset(&b64);
+
+        let mut inp_txout_sec: HashMap<usize, TxOutSecrets> = HashMap::new();
+        for (i, inp) in sample_inputs().iter().enumerate() {
+            inp_txout_sec.insert(
+                i,
+                TxOutSecrets {
+                    asset: asset_from_display_hex(&inp.asset).unwrap(),
+                    asset_bf: AssetBlindingFactor::from_slice(&[0u8; 32]).unwrap(),
+                    value: inp.value,
+                    value_bf: ValueBlindingFactor::from_slice(&[0u8; 32]).unwrap(),
+                },
+            );
+        }
+
+        let secp = Secp256k1::new();
+        let mut rng = OsRng;
+        pset.blind_last(&mut rng, &secp, &inp_txout_sec).unwrap();
+
+        // The confidential-address output is now fully blinded...
+        let blinded_out = &pset.outputs()[0];
+        assert!(blinded_out.amount_comm.is_some());
+        assert!(blinded_out.asset_comm.is_some());
+        assert!(blinded_out.is_fully_blinded());
+
+        let blinded_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, serialize(&pset));
+        let (outs, _ins) = inspect_pset(&blinded_b64, &AddressParams::ELEMENTS).unwrap();
+
+        // ...but the declared fields the gate verifies are intact.
+        assert_eq!(outs[0].value, Field::Explicit(100_000_000));
+        assert_eq!(outs[0].asset, Field::Explicit(USDT.to_string()));
+        assert_eq!(outs[0].address, Some(ct_address()));
+        assert_eq!(outs[2].value, Field::Explicit(12_810));
+    }
+}

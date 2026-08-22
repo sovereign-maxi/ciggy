@@ -230,4 +230,89 @@ defmodule CiggyTest do
       assert {:error, :invalid_txout} = Ciggy.unblind_txout(<<0xFF, 0xFF, 0xFF>>, <<>>)
     end
   end
+
+  describe "create_pset/2 + pset_outputs/2" do
+    # secp256k1 generator point — valid curve point in the x-only and
+    # compressed forms `p2tr_ct_address/3` wants.
+    @g_xonly Base.decode16!("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798")
+    @g_compressed Base.decode16!(
+                    "0279BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798"
+                  )
+
+    @usdt "ce091c998b83c78bb71a632313ba3760f1763d9cfcffae02258ffa9865a37bd2"
+    @lbtc "6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d"
+    @txid_a String.duplicate("aa", 32)
+    @txid_b String.duplicate("bb", 32)
+
+    defp ct_address do
+      {:ok, address} = Ciggy.p2tr_ct_address(@g_xonly, @g_compressed, :elements_regtest)
+      address
+    end
+
+    defp sample_specs do
+      inputs = [
+        %{prev_txid: @txid_a, vout: 0, value: 200_000_000, asset: @usdt},
+        %{prev_txid: @txid_b, vout: 1, value: 10_000_000, asset: @lbtc}
+      ]
+
+      outputs = [
+        %{address: ct_address(), value: 100_000_000, asset: @usdt},
+        %{value: 12_810, asset: @lbtc}
+      ]
+
+      {inputs, outputs}
+    end
+
+    test "round-trips: declared outputs, addresses and input values decode back" do
+      {inputs, outputs} = sample_specs()
+
+      assert {:ok, psbt} = Ciggy.create_pset(inputs, outputs)
+      assert {:ok, decoded} = Ciggy.pset_outputs(psbt, :elements_regtest)
+
+      assert [%{vout: 0} = payout, %{vout: 1, fee: true} = fee_out] = decoded.outputs
+      assert payout.address == ct_address()
+      assert payout.value == 100_000_000
+      assert payout.asset == @usdt
+      assert payout.fee == false
+      assert fee_out.address == nil
+      assert fee_out.value == 12_810
+      assert fee_out.asset == @lbtc
+
+      assert [in0, in1] = decoded.inputs
+      assert in0.value == 200_000_000
+      assert in0.asset == @usdt
+      assert in1.value == 10_000_000
+      assert in1.asset == @lbtc
+    end
+
+    test "the built PSET feeds the sighash path" do
+      {inputs, outputs} = sample_specs()
+      {:ok, psbt} = Ciggy.create_pset(inputs, outputs)
+
+      assert {:ok, sighashes} = Ciggy.psbt_sighashes(psbt, 0x00, @regtest_genesis)
+      assert length(sighashes) == 2
+      Enum.each(sighashes, fn s -> assert byte_size(s) == 32 end)
+    end
+
+    test "rejects an undecodable address" do
+      {inputs, _outputs} = sample_specs()
+
+      assert {:error, :invalid_address} =
+               Ciggy.create_pset(inputs, [%{address: "ert1qq...nope", value: 1, asset: @usdt}])
+    end
+
+    test "rejects garbage psbt bytes on decode" do
+      assert {:error, :invalid_psbt_base64} =
+               Ciggy.pset_outputs("!!! not base64 !!!", :elements_regtest)
+
+      assert {:error, :invalid_psbt} =
+               Ciggy.pset_outputs(Base.encode64(<<1, 2, 3>>), :elements_regtest)
+    end
+
+    test "input validation" do
+      assert {:error, :invalid_input} = Ciggy.create_pset([], [])
+      assert {:error, :invalid_input} = Ciggy.pset_outputs(nil, :elements_regtest)
+      assert {:error, :invalid_input} = Ciggy.pset_outputs("cHNidA==", :bitcoin_mainnet)
+    end
+  end
 end

@@ -89,6 +89,8 @@ Add as a path dependency in your `mix.exs`:
 | `psbt_sighashes/3` | Extract tx + prevouts from a base64 PSET and compute the sighash for every input |
 | `attach_tap_key_sig/3` | Attach a 64-byte BIP-340 Schnorr signature as `PSBT_IN_TAP_KEY_SIG` on the given input |
 | `pset_blind/3` | Blind a PSET's outputs in two phases and return the blinding factors for a chosen subset (typically the change output) |
+| `pset_outputs/2` | Decode a base64 PSET's declared inputs and outputs (addresses, fee flags, values, asset ids) — reads the explicit fields that survive blinding |
+| `create_pset/2` | Build a minimal Liquid PSET from explicit input + output specs — test/dev-harness constructor, not a replacement for elementsd's `createpsbt` |
 | `unblind_txout/2` | Recover value + asset + blinding factors from a serialised `TxOut` given its blinding privkey |
 | `unblind_tx_output/3` | Same as `unblind_txout/2` but pulls the output at `vout_index` from a raw transaction first |
 | `p2tr_ct_address/3` | Encode a confidential P2TR (blech32) address from a Taproot-tweaked x-only pubkey + blinding pubkey |
