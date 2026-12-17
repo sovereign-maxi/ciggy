@@ -31,8 +31,8 @@ application.
 
 ## Prerequisites
 
-- Elixir >= 1.17
-- Rust toolchain (stable); the NIF compiles automatically via Rustler
+- Elixir 1.20.4 / OTP 28.5
+- Rust toolchain 1.94.1; the NIF compiles automatically via Rustler
 
 ## Installation
 
