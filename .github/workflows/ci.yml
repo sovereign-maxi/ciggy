@@ -63,6 +63,11 @@ jobs:
       - name: Credo
         run: mix credo --strict
 
+      - name: Rebuild NIF for test environment
+        env:
+          MIX_ENV: test
+        run: mix compile --force
+
       - name: Tests
         run: mix test
 
